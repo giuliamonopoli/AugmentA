@@ -8,6 +8,31 @@ from vtk_openCARP_methods_ibt.vtk_methods.thresholding import get_threshold_betw
 from vtk_openCARP_methods_ibt.vtk_methods.filters import apply_vtk_geom_filter
 
 from Atrial_LDRBM.Generate_Boundaries.mesh import Mesh
+def _ensure_vtk_compat() -> None:
+    """Ensure VTK API compatibility across VTK wheels.
+
+    Some VTK wheels expose `vtkGenerateIds` but not `vtk.vtkIdFilter` via the top-level
+    `vtk` shim module. Third-party deps (vtk-openCARP-methods-ibt) may still call
+    `vtk.vtkIdFilter()`. We alias it if needed.
+    """
+
+    try:
+        import vtk  # type: ignore
+    except Exception:
+        return
+
+    if hasattr(vtk, "vtkIdFilter"):
+        return
+
+    try:
+        from vtkmodules.vtkFiltersCore import vtkIdFilter as _vtkIdFilter  # type: ignore
+    except Exception:
+        from vtkmodules.vtkFiltersCore import vtkGenerateIds as _vtkIdFilter  # type: ignore
+
+    vtk.vtkIdFilter = _vtkIdFilter
+
+
+_ensure_vtk_compat()
 
 
 class EpiEndoSeparator:
