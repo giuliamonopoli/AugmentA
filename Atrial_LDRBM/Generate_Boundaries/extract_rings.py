@@ -286,7 +286,7 @@ def mark_LA_rings(LAA_id, rings, b_tag, centroids, outdir, LA):
     # creates a list pvs containing the indices of all rings that are not the MV.
     pvs = [i for i in range(len(rings)) if rings[i].name != "MV"]
 
-    estimator = KMeans(n_clusters=2)
+    estimator = KMeans(n_clusters=2, random_state=0, n_init=10)
     estimator.fit([r.center for r in rings if r.name != "MV"])
     label_pred = estimator.labels_
 
@@ -302,13 +302,13 @@ def mark_LA_rings(LAA_id, rings, b_tag, centroids, outdir, LA):
     RSPV_id = cutting_plane_to_identify_RSPV(LPVs, RPVs, rings)
     RSPV_id = RPVs.index(RSPV_id)
 
-    estimator = KMeans(n_clusters=2)
+    estimator = KMeans(n_clusters=2, random_state=0, n_init=10)
     estimator.fit([r.center for r in [rings[i] for i in LPVs]])
     LPV_lab = estimator.labels_
     LSPVs = [LPVs[i] for i in np.where(LPV_lab == LPV_lab[LSPV_id])[0]]
     LIPVs = [LPVs[i] for i in np.where(LPV_lab != LPV_lab[LSPV_id])[0]]
 
-    estimator = KMeans(n_clusters=2)
+    estimator = KMeans(n_clusters=2, random_state=0, n_init=10)
     estimator.fit([r.center for r in [rings[i] for i in RPVs]])
     RPV_lab = estimator.labels_
     RSPVs = [RPVs[i] for i in np.where(RPV_lab == RPV_lab[RSPV_id])[0]]
@@ -376,7 +376,7 @@ def mark_RA_rings(RAA_id, rings, b_tag, centroids, outdir):
     # rings[np.argmax([r.np for r in rings])].name = "TV"
     other = [i for i in range(len(rings)) if rings[i].name != "TV"]
 
-    estimator = KMeans(n_clusters=2)
+    estimator = KMeans(n_clusters=2, random_state=0, n_init=10)
     estimator.fit([r.center for r in rings if r.name != "TV"])
     label_pred = estimator.labels_
 

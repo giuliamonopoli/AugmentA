@@ -211,6 +211,47 @@ class RingDetector:
         return pvs, LPVs, RPVs, min_ap_dist
 
     @staticmethod
+    def _rim_radius(ring: Ring) -> float:
+        """
+        Mean distance from a ring's rim points to their own centroid.
+
+        This is the only size measure here that tracks the ORIFICE rather than
+        the mesh: point count confuses a densely-sampled vein with a large valve,
+        while rim radius does not. Used to tell a genuine orifice from a puncture
+        — a spherical cut of radius R leaves a rim of radius comparable to R,
+        whereas an incidental puncture leaves one an order of magnitude smaller
+        (measured on this cohort: genuine rims 6.4-18.6 mm against a 17.5 mm cut,
+        punctures 2.1 and 4.7 mm).
+        """
+        pts = vtk_to_numpy(ring.vtk_polydata.GetPoints().GetData())
+        if len(pts) == 0:
+            return 0.0
+        return float(np.mean(np.linalg.norm(pts - pts.mean(axis=0), axis=1)))
+
+    @staticmethod
+    def _assign_rings_to_seeds(rings: list[Ring],
+                               candidate_indices: list[int],
+                               seed_names: list[str],
+                               seeds: dict) -> dict:
+        """
+        Bijectively match named picks to detected rings, nearest centroid first.
+
+        Rectangular Hungarian, so a cut that left more loops than there are
+        orifices simply leaves the extras unassigned rather than forcing one of
+        them into an anatomical name.
+
+        Returns {seed_name: ring_index}.
+        """
+        from scipy.optimize import linear_sum_assignment
+
+        cost = np.array([[float(np.linalg.norm(np.asarray(rings[ri].center)
+                                               - np.asarray(seeds[nm])))
+                          for nm in seed_names]
+                         for ri in candidate_indices])
+        rows, cols = linear_sum_assignment(cost)
+        return {seed_names[c]: candidate_indices[r] for r, c in zip(rows, cols)}
+
+    @staticmethod
     def _name_pv_subgroup(group_indices: list[int],
                           group_name_prefix: str,
                           rings: list[Ring],
@@ -220,6 +261,21 @@ class RingDetector:
         Helper method to assign anatomical names (superior/inferior) to a subgroup of PV rings.
         The group_name_prefix is either "L" for left or "R" for right.
         """
+        # A side with a single vein cannot be split into superior/inferior.
+        # KMeans raises "n_samples=1 should be >= n_clusters=2" here, and the
+        # caller used to swallow it and return no centroids at all — the case
+        # then died much later on a missing LA_boundaries_tagged.vtk, which says
+        # nothing about the cause. Name what we have and let the ring-count gate
+        # in preprocess report the real problem.
+        if len(group_indices) < n_clusters:
+            print(f"WARNING: only {len(group_indices)} ring(s) on the "
+                  f"{group_name_prefix} side — cannot split superior/inferior. "
+                  f"Naming {group_name_prefix}SPV; the missing vein will be "
+                  f"reported by the ring-count gate.")
+            for idx in group_indices:
+                rings[idx].name = f"{group_name_prefix}SPV"
+            return
+
         # Get centers of rings in the current group_indices
         estimator = KMeans(n_clusters=n_clusters, random_state=0, n_init=10)
         subgroup_centers = [rings[idx].center for idx in group_indices]
@@ -234,31 +290,149 @@ class RingDetector:
         for idx in IPV_idxs:
             rings[idx].name = f"{group_name_prefix}IPV"
 
+    def _label_from_seeds(self,
+                          rings: list[Ring],
+                          seeds: dict,
+                          pv_names: list[str],
+                          mv_cut_radius: float | None,
+                          mv_rim_min_frac: float,
+                          debug: bool = False):
+        """
+        Choose MV and the left/right split from operator-picked orifice seeds.
+
+        Returns (mv_idx, LPVs, RPVs, LSPV_local, RSPV_local) where the last two
+        are positions WITHIN LPVs / RPVs, as `_name_pv_subgroup` expects.
+        """
+        radii = [self._rim_radius(r) for r in rings]
+
+        # Default: the largest orifice. Independent of sampling density, and of
+        # the atlas.
+        mv_idx = int(np.argmax(radii))
+
+        # The MV pick may override that — but only onto a real orifice. Without
+        # this guard the nearest ring to the MV pick can be a puncture wedged
+        # between two cuts: measured 2.1 mm and 4.7 mm rim radius on two cases
+        # whose true mitral rim was 17.9 and 17.5 mm. Such a swap IMPROVES the
+        # Stage-2 centroid residual (a puncture in roughly the right place has
+        # roughly the right centroid) while destroying the ring point cloud that
+        # Stage 3 actually warps, so residual alone cannot be trusted to catch it.
+        mv_dists = [float(np.linalg.norm(np.asarray(r.center) - np.asarray(seeds["MV"])))
+                    for r in rings]
+        pick_idx = int(np.argmin(mv_dists))
+        if pick_idx != mv_idx:
+            floor = (mv_rim_min_frac * mv_cut_radius) if mv_cut_radius else 0.0
+            if radii[pick_idx] >= floor:
+                print(f"INFO: MV taken from the pick (rim radius "
+                      f"{radii[pick_idx]:.1f} mm, {mv_dists[pick_idx]:.1f} mm from "
+                      f"the seed) over the largest orifice "
+                      f"({radii[mv_idx]:.1f} mm).")
+                mv_idx = pick_idx
+            else:
+                print(f"WARNING: ignoring the MV pick — the ring nearest it has a "
+                      f"rim radius of {radii[pick_idx]:.1f} mm, below the "
+                      f"{floor:.1f} mm floor for a {mv_cut_radius:.1f} mm cut, so "
+                      f"it is a puncture rather than the mitral orifice. Keeping "
+                      f"the largest orifice ({radii[mv_idx]:.1f} mm) as MV.")
+        rings[mv_idx].name = "MV"
+
+        others = [i for i in range(len(rings)) if i != mv_idx]
+        assigned = self._assign_rings_to_seeds(rings, others, pv_names, seeds)
+
+        LPVs = [assigned[n] for n in ("LSPV", "LIPV") if n in assigned]
+        RPVs = [assigned[n] for n in ("RSPV", "RIPV") if n in assigned]
+
+        if debug:
+            for n, ri in assigned.items():
+                d = float(np.linalg.norm(np.asarray(rings[ri].center) - np.asarray(seeds[n])))
+                print(f"DEBUG seeds: {n} -> ring {ri} "
+                      f"({rings[ri].np} pts, rim {radii[ri]:.1f} mm, {d:.1f} mm from pick)")
+
+        # `_name_pv_subgroup` still performs the superior/inferior split; the pick
+        # only says which cluster is the superior one, replacing the apex distance
+        # (left side) and the "first point above a cutting plane" heuristic (right
+        # side) that chose that seed before. With the usual two veins per side the
+        # KMeans is degenerate — one cluster each — so S/I effectively comes from
+        # the picks too, and a pick file with S and I transposed is corrected
+        # afterwards by the pipeline's permutation arbiter, not here. (Measured:
+        # two of nineteen carto pick files are transposed on one side.)
+        LSPV_local = LPVs.index(assigned["LSPV"]) if "LSPV" in assigned and LPVs else 0
+        RSPV_local = RPVs.index(assigned["RSPV"]) if "RSPV" in assigned and RPVs else 0
+        return mv_idx, LPVs, RPVs, LSPV_local, RSPV_local
+
     def mark_la_rings(self,
                       LAA_id: int,
                       rings: list[Ring],
                       b_tag: np.ndarray,
                       centroids: dict,
                       LA_region: vtk.vtkPolyData,
-                      debug: bool = False) \
+                      debug: bool = False,
+                      ring_seeds: dict | None = None,
+                      mv_cut_radius: float | None = None,
+                      mv_rim_min_frac: float = 0.32) \
             -> tuple[np.ndarray, dict]:
         """
         Marks the left atrial rings (MV and PVs) by assigning anatomical names, updating
         boundary tags in the b_tag array, and recording centroids.
+
+        `ring_seeds` — optional {name: (x,y,z)} of operator-picked orifice seeds
+        (MV, LSPV, LIPV, RSPV, RIPV). When given, left/right and the MV identity
+        come from those picks instead of from the apex/point-count heuristics;
+        when None the original heuristic path runs unchanged.
+
+        Why: the heuristic left/right rule is `_cluster_rings`, which calls
+        "left" whichever KMeans cluster holds the vein nearest the LAA apex. That
+        is only as good as the apex. Measured on this cohort, three patients had
+        an apex sitting 1.0-2.7 mm from the RSPV orifice, which flipped every PV
+        label on BOTH modalities and left Stage-2 alignment at 20-25 mm against a
+        15 mm gate. The operator has already named each vein; use that.
+
+        MV is likewise not "the ring with the most points" — on a Carto map the
+        mitral region is often the most sparsely sampled part of the mesh, and
+        the margin between MV and the largest vein got as low as 2 points. Default
+        to the largest rim RADIUS, and let the MV pick override that only when the
+        ring it points at is a plausible orifice (`mv_rim_min_frac` of the cut
+        radius) rather than an incidental puncture.
         """
+        pv_names = ["LSPV", "LIPV", "RSPV", "RIPV"]
+        use_picks = bool(ring_seeds) and all(n in ring_seeds for n in ["MV"] + pv_names)
+        if ring_seeds and not use_picks:
+            # Falling back silently would run the apex heuristic under a flag that
+            # says otherwise, which is exactly the kind of quiet substitution that
+            # made this bug take so long to find.
+            missing = [n for n in ["MV"] + pv_names if n not in ring_seeds]
+            print(f"WARNING: pick-based ring naming requested but seeds are "
+                  f"missing for {missing} — falling back to the apex/point-count "
+                  f"heuristics for this mesh.")
 
-        # Identify the Mitral Valve ring by choosing the ring with the most points
-        mv_idx = np.argmax([r.np for r in rings])
-        rings[mv_idx].name = "MV"
+        if use_picks:
+            mv_idx, LPVs, RPVs, LSPV_id, RSPV_id = self._label_from_seeds(
+                rings, ring_seeds, pv_names, mv_cut_radius, mv_rim_min_frac, debug)
+        else:
+            # Identify the Mitral Valve ring by choosing the ring with the most points
+            mv_idx = np.argmax([r.np for r in rings])
+            rings[mv_idx].name = "MV"
 
-        # Cluster non-MV rings into left and right groups.
-        pvs, LPVs, RPVs, min_ap_dist = self._cluster_rings(rings)
+            # Cluster non-MV rings into left and right groups.
+            pvs, LPVs, RPVs, min_ap_dist = self._cluster_rings(rings)
 
-        LSPV_id = LPVs.index(pvs[min_ap_dist])
-        self._cutting_plane_to_identify_UAC(LPVs, RPVs, rings, LA_region)
+            LSPV_id = LPVs.index(pvs[min_ap_dist])
 
-        global_rspv = self._cutting_plane_to_identify_RSPV(LPVs, RPVs, rings)
-        RSPV_id = RPVs.index(global_rspv)
+        # UAC path generation needs a vein on each side to define its plane.
+        # KMeans always gave two non-empty clusters, so the heuristic path could
+        # not hit this; a pick-based split can, when a cut left one side unopened.
+        # np.mean of an empty list would put NaN into the plane and fail in a way
+        # that says nothing about the cause.
+        if LPVs and RPVs:
+            self._cutting_plane_to_identify_UAC(LPVs, RPVs, rings, LA_region)
+        else:
+            print(f"WARNING: skipping UAC path generation — {len(LPVs)} left and "
+                  f"{len(RPVs)} right vein(s) found, need at least one of each. "
+                  f"The UAC .vtx files will be absent (they are not used by the "
+                  f"atlas-bridge registration).")
+
+        if not use_picks:
+            global_rspv = self._cutting_plane_to_identify_RSPV(LPVs, RPVs, rings)
+            RSPV_id = RPVs.index(global_rspv)
 
         self._name_pv_subgroup(LPVs, "L", rings, local_seed_idx=LSPV_id)
         self._name_pv_subgroup(RPVs, "R", rings, local_seed_idx=RSPV_id)
@@ -373,7 +547,12 @@ class RingDetector:
         rpv_centers = [rings[i].center for i in RPV_indices]
         rpv_mean = np.mean(rpv_centers, axis=0)
 
-        mv_index = np.argmax([r.np for r in rings])
+        # Use the ring actually NAMED MV rather than re-deriving it from point
+        # counts: the caller may have identified MV by rim radius or from the
+        # operator's pick, and re-deriving here would silently build the plane
+        # around a different ring than the one everything else calls the valve.
+        mv_index = next((i for i, r in enumerate(rings) if r.name == "MV"),
+                        int(np.argmax([r.np for r in rings])))
         mv_mean = rings[mv_index].center
 
         plane = initialize_plane_with_points(mv_mean, rpv_mean, lpv_mean, mv_mean)

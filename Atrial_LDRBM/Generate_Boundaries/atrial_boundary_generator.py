@@ -1123,13 +1123,22 @@ class AtrialBoundaryGenerator:
                  ra_apex: int = None,
                  la_base: int = None,
                  ra_base: int = None,
-                 debug: bool = True):
+                 debug: bool = True,
+                 ring_seeds: Dict[str, Any] = None,
+                 mv_cut_radius: float = None):
         self.mesh_path = mesh_path
         self.la_apex = la_apex
         self.ra_apex = ra_apex
         self.la_base = la_base
         self.ra_base = ra_base
         self.debug = debug
+        # Optional operator-picked orifice seeds ({"MV": (x,y,z), "LSPV": ...}).
+        # When set, RingDetector names the LA rings from these instead of from
+        # the apex-distance / point-count heuristics; when None the heuristics
+        # run exactly as before. mv_cut_radius is the radius the MV orifice was
+        # cut with, used only to reject a puncture masquerading as the valve.
+        self.ring_seeds = ring_seeds
+        self.mv_cut_radius = mv_cut_radius
 
         self.ring_info: Dict[str, Any] = {}
         self.element_tags: Dict[str, str] = {}
@@ -1436,7 +1445,9 @@ class AtrialBoundaryGenerator:
                     np.zeros(la_region_polydata.GetNumberOfPoints()),
                     {},
                     la_isolated_region_polydata,
-                    debug=self.debug
+                    debug=self.debug,
+                    ring_seeds=self.ring_seeds,
+                    mv_cut_radius=self.mv_cut_radius,
                 )
 
                 # Attach boundary tags to point data and write to disk
@@ -1497,7 +1508,13 @@ class AtrialBoundaryGenerator:
                 print(f"FATAL ERROR: Pipeline failed — {e} in {tr[-1].name} at line {tr[-1].lineno}", file=sys.stderr)
 
                 print(f"ERROR during LA ring detection/marking: {e}")
-                return {}
+                # Returning {} here used to hide the real cause: no
+                # LA_boundaries_tagged.vtk was written, and the caller failed
+                # much later with a bare "file not found" that says nothing about
+                # ring detection. Four cases in this cohort died that way, all of
+                # them actually raising "n_samples=1 should be >= n_clusters=2"
+                # from the superior/inferior split. Let the caller see it.
+                raise
 
         return {}
 
